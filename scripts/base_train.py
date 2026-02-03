@@ -12,6 +12,7 @@ python -m scripts.base_train --depth=4 --max-seq-len=512 --device-batch-size=1 -
 """
 
 import gc
+import math
 import os
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 import argparse
@@ -20,6 +21,7 @@ from contextlib import nullcontext
 
 import wandb
 import torch
+import torch.distributed as dist
 
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
@@ -72,6 +74,21 @@ parser.add_argument("--sample-every", type=int, default=2000, help="sample from 
 parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints every N steps (-1 = only at end)")
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
+# KAG Metrics
+parser.add_argument("--kag-every", type=int, default=-1, help="compute KAG metrics every N steps (-1=disable)")
+parser.add_argument("--kag-blocks", type=int, nargs="*", default=None, help="block indices to monitor (default: auto ~5 evenly spaced)")
+parser.add_argument("--kag-k", type=int, default=2, help="k-minor size for KAG metrics")
+parser.add_argument("--kag-num-samples", type=int, default=300, help="number of minors to sample")
+parser.add_argument("--kag-token-idx", type=int, default=-1, help="token position for Jacobian (-1=last)")
+parser.add_argument("--kag-attn", action="store_true", help="also compute attention Jacobians (expensive)")
+parser.add_argument("--kag-resid", action="store_true", help="also compute residual stream (full block) Jacobians (expensive)")
+parser.add_argument("--kag-attn-seq-len", type=int, default=256, help="max sequence length for attention/residual Jacobian")
+# Lambda wiggle
+parser.add_argument("--wiggle-mode", type=str, default="off", choices=["off", "always", "triggered"], help="lambda wiggle mode (default: off)")
+parser.add_argument("--wiggle-epsilon", type=float, default=0.02, help="wiggle amplitude (default: 0.02)")
+parser.add_argument("--wiggle-omega", type=float, default=0.01, help="temporal frequency, radians/step (~628 steps/cycle at default)")
+parser.add_argument("--wiggle-phi", type=float, default=0.0, help="depth phase shift per layer (0 = all in sync)")
+parser.add_argument("--wiggle-target", type=str, default="resid", choices=["resid", "x0", "both"], help="which lambdas to wiggle (default: resid)")
 args = parser.parse_args()
 user_config = vars(args).copy()  # for logging
 # -----------------------------------------------------------------------------
@@ -190,6 +207,35 @@ num_scaling_params = param_counts['transformer_matrices'] + param_counts['lm_hea
 num_flops_per_token = model.estimate_flops()
 print0(f"Estimated FLOPs per token: {num_flops_per_token:e}")
 
+# KAG: auto-select monitored blocks (~5 evenly spaced including first+last)
+if args.kag_every > 0:
+    if args.kag_blocks is not None:
+        kag_blocks = args.kag_blocks
+    else:
+        n = num_layers
+        if n <= 5:
+            kag_blocks = list(range(n))
+        else:
+            step_size = (n - 1) / 4  # 5 blocks including first and last
+            kag_blocks = [round(i * step_size) for i in range(5)]
+    kag_types = ["MLP"] + (["attn"] if args.kag_attn else []) + (["resid"] if args.kag_resid else [])
+    print0(f"KAG: monitoring blocks {kag_blocks} every {args.kag_every} steps ({'+'.join(kag_types)})")
+    _kag_fn = [None]  # deferred import, mutable container for closure
+else:
+    kag_blocks = []
+
+# Lambda wiggle configuration
+if args.wiggle_mode == "triggered":
+    print0("WARNING: triggered wiggle mode not yet implemented, falling back to off")
+    args.wiggle_mode = "off"
+if args.wiggle_mode != "off":
+    cycle_len = 2 * math.pi / args.wiggle_omega if args.wiggle_omega > 0 else float('inf')
+    print0(f"Lambda wiggle: mode={args.wiggle_mode} eps={args.wiggle_epsilon} "
+           f"omega={args.wiggle_omega} (~{cycle_len:.0f} steps/cycle) "
+           f"phi={args.wiggle_phi} target={args.wiggle_target}")
+    if args.wiggle_epsilon >= 0.5:
+        print0("WARNING: wiggle epsilon >= 0.5 may cause lambda values to go negative!")
+
 # Calculate number of iterations. Either it is given, or from target flops, or from target data:param ratio (in that order)
 assert args.num_iterations > 0 or args.target_param_data_ratio > 0 or args.target_flops > 0
 if args.num_iterations > 0:
@@ -259,6 +305,11 @@ def get_muon_momentum(it):
 def get_weight_decay(it):
     return weight_decay_scaled * (1 - it / num_iterations)
 
+# Lambda wiggle: deterministic sinusoidal perturbation
+def compute_wiggle(step, n_layers, epsilon, omega, phi, device):
+    layers = torch.arange(n_layers, dtype=torch.float32, device=device)
+    return epsilon * torch.sin(omega * step + phi * layers)
+
 # -----------------------------------------------------------------------------
 # Loop state (variables updated by the training loop)
 
@@ -268,6 +319,8 @@ if not resuming:
     min_val_bpb = float("inf")
     smooth_train_loss = 0 # EMA of training loss
     total_training_time = 0 # total wall-clock time of training
+    wiggle_active = (args.wiggle_mode == "always")
+    wiggle_trigger_step = None
 else:
     step = meta_data["step"]
     loop_state = meta_data["loop_state"]
@@ -275,6 +328,8 @@ else:
     min_val_bpb = loop_state["min_val_bpb"]
     smooth_train_loss = loop_state["smooth_train_loss"]
     total_training_time = loop_state["total_training_time"]
+    wiggle_active = loop_state.get("wiggle_active", args.wiggle_mode == "always")
+    wiggle_trigger_step = loop_state.get("wiggle_trigger_step", None)
 
 # -----------------------------------------------------------------------------
 # Training loop
@@ -314,6 +369,63 @@ while True:
             "core_metric": results["core_metric"],
             "centered_results": results["centered_results"],
         })
+        model.train()
+
+    # once in a while: compute KAG metrics (all ranks participate, gathered to rank 0)
+    if args.kag_every > 0 and (last_step or (step > 0 and step % args.kag_every == 0)):
+        # Deferred import on first use (experiments/ and kag_core/ live in the parent repo)
+        if _kag_fn[0] is None:
+            import sys
+            _kag_repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+            if _kag_repo_root not in sys.path:
+                sys.path.insert(0, _kag_repo_root)
+            from experiments.nanochat_kag.hooks import compute_kag_metrics
+            _kag_fn[0] = compute_kag_metrics
+        model.eval()
+        # Broadcast input_ids from rank 0 so all ranks use the same activations
+        if ddp:
+            kag_input = x[:1].clone()
+            dist.broadcast(kag_input, src=0)
+        else:
+            kag_input = x[:1]
+        kag_results = _kag_fn[0](
+            orig_model, kag_input,
+            kag_blocks,
+            token_idx=args.kag_token_idx,
+            k=args.kag_k,
+            num_samples=args.kag_num_samples,
+            include_attn=args.kag_attn,
+            include_resid=args.kag_resid,
+            attn_seq_len=args.kag_attn_seq_len,
+            ddp_rank=ddp_rank,
+            ddp_world_size=ddp_world_size,
+        )
+        if master_process:
+            # Print summary
+            avg_pr = kag_results.get("kag/avg_mlp_pr", float("nan"))
+            avg_rr = kag_results.get("kag/avg_mlp_rr", float("nan"))
+            avg_kl = kag_results.get("kag/avg_mlp_kl", float("nan"))
+            summary = f"Step {step:05d} | KAG MLP: PR={avg_pr:.4f} RR={avg_rr:.4f} KL={avg_kl:.4f}"
+            if args.kag_attn:
+                attn_pr = kag_results.get("kag/avg_attn_pr", float("nan"))
+                attn_rr = kag_results.get("kag/avg_attn_rr", float("nan"))
+                attn_kl = kag_results.get("kag/avg_attn_kl", float("nan"))
+                summary += f" | Attn: PR={attn_pr:.4f} RR={attn_rr:.4f} KL={attn_kl:.4f}"
+            if args.kag_resid:
+                resid_pr = kag_results.get("kag/avg_resid_pr", float("nan"))
+                resid_rr = kag_results.get("kag/avg_resid_rr", float("nan"))
+                resid_kl = kag_results.get("kag/avg_resid_kl", float("nan"))
+                summary += f" | Resid: PR={resid_pr:.4f} RR={resid_rr:.4f} KL={resid_kl:.4f}"
+            print0(summary)
+            # Log to WandB
+            wandb_run.log({
+                "step": step,
+                "total_training_flops": flops_so_far,
+                **kag_results,
+            })
+        gc.collect()
+        if device_type == "cuda":
+            torch.cuda.empty_cache()
         model.train()
 
     # once in a while: sample from the model (only on master process)
@@ -356,6 +468,8 @@ while True:
                     "min_val_bpb": min_val_bpb,
                     "smooth_train_loss": smooth_train_loss,
                     "total_training_time": total_training_time,
+                    "wiggle_active": wiggle_active,
+                    "wiggle_trigger_step": wiggle_trigger_step,
                 },
             },
             rank=ddp_rank,
@@ -367,6 +481,17 @@ while True:
 
     # -------------------------------------------------------------------------
     # single training step
+    # apply lambda wiggle before forward pass
+    wiggle_perturbation = None
+    if wiggle_active:
+        wiggle_perturbation = compute_wiggle(
+            step, num_layers, args.wiggle_epsilon, args.wiggle_omega,
+            args.wiggle_phi, device=orig_model.resid_lambdas.device,
+        )
+        if args.wiggle_target in ("resid", "both"):
+            orig_model.resid_lambdas.data.add_(wiggle_perturbation)
+        if args.wiggle_target in ("x0", "both"):
+            orig_model.x0_lambdas.data.add_(wiggle_perturbation)
     # evaluate the gradient
     synchronize()
     t0 = time.time()
@@ -377,6 +502,12 @@ while True:
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         loss.backward()
         x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
+    # remove wiggle before optimizer step (so optimizer sees true lambda values)
+    if wiggle_perturbation is not None:
+        if args.wiggle_target in ("resid", "both"):
+            orig_model.resid_lambdas.data.sub_(wiggle_perturbation)
+        if args.wiggle_target in ("x0", "both"):
+            orig_model.x0_lambdas.data.sub_(wiggle_perturbation)
     # step the optimizer
     lrm = get_lr_multiplier(step)
     muon_momentum = get_muon_momentum(step)
@@ -427,6 +558,11 @@ while True:
             "train/mfu": mfu,
             "train/epoch": epoch,
         }
+        if args.wiggle_mode != "off":
+            log_data["wiggle/active"] = float(wiggle_active)
+            if wiggle_active:
+                log_data["wiggle/resid_lambda_mean"] = orig_model.resid_lambdas.mean().item()
+                log_data["wiggle/resid_lambda_std"] = orig_model.resid_lambdas.std().item()
         wandb_run.log(log_data)
 
     # state update
