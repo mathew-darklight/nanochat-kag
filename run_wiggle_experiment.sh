@@ -5,7 +5,8 @@ set -e
 
 cd /home/ubuntu/kag/nanochat
 
-COMMON_ARGS="--depth=24 --device-batch-size=4 --window-pattern=L \
+COMMON_ARGS="--depth=24 --device-batch-size=32 --window-pattern=L \
+  --target-param-data-ratio=12.0 \
   --kag-every=500 --kag-attn --kag-resid \
   --core-metric-every=2000 --eval-every=250 --sample-every=2000 \
   --save-every=5000"
