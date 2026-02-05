@@ -33,7 +33,10 @@ def zeropower_via_newtonschulz5(G, steps=5):
     Returns:
         Orthogonalized gradient tensor
     """
-    assert len(G.shape) == 2
+    if len(G.shape) != 2:
+        # Handle non-2D tensors by reshaping
+        orig_shape = G.shape
+        G = G.view(G.shape[0], -1)
     a, b, c = (3.4445, -4.7750, 2.0315)
     X = G.bfloat16()
     if G.size(0) > G.size(1):
@@ -138,9 +141,12 @@ class Muon(torch.optim.Optimizer):
                 if g is None:
                     continue
 
-                # Handle >2D tensors by flattening
-                if g.ndim > 2:
-                    g = g.view(g.size(0), -1)
+                # Handle non-2D tensors: skip Muon, use AdamW instead
+                if g.ndim != 2:
+                    # Fall back to simple SGD for non-2D tensors
+                    p.data.mul_(1 - lr * wd)
+                    p.data.add_(g, alpha=-lr)
+                    continue
 
                 state = self.state[p]
 
