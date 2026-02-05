@@ -108,8 +108,8 @@ if args.fsdp:
     from accelerate.utils import FullyShardedDataParallelPlugin
 
     fsdp_plugin = FullyShardedDataParallelPlugin(
-        sharding_strategy=args.fsdp_sharding,  # "full", "grad_op", "no_shard"
-        backward_prefetch="backward_pre",
+        reshard_after_forward=args.fsdp_sharding,  # "FULL_SHARD", "SHARD_GRAD_OP", "NO_SHARD"
+        backward_prefetch="BACKWARD_PRE",
         auto_wrap_policy="transformer_based_wrap",
         transformer_cls_names_to_wrap=["Block"],  # nanochat.gpt.Block
         use_orig_params=True,  # Required for torch.compile
