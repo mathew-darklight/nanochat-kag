@@ -37,6 +37,14 @@ class GPTConfig:
     # Characters: L=long (full context), S=short (half context)
     # Examples: "L"=all full context, "SL"=alternating, "SSL"=two short then one long
     window_pattern: str = "SSSL"
+    # KAN MLP configuration
+    mlp_type: str = "standard"  # "standard" or "kan"
+    kan_degrees: tuple = (3, 5)  # polynomial degrees for KAN basis
+    kan_basis_type: str = "hermite"  # "hermite" or "chebyshev"
+    kan_envelope_sigma: float = 16.0  # sigma^2 for Hermite Gaussian envelope
+    kan_use_multiplicative: bool = True  # use A*B multiplicative branches
+    kan_use_pade: bool = False  # use Pade-style 1/(1+C^2) denominator
+    kan_coeff_use_muon: bool = False  # use Muon for KAN coefficients (default: AdamW)
 
 
 def norm(x):
@@ -135,7 +143,12 @@ class Block(nn.Module):
     def __init__(self, config, layer_idx):
         super().__init__()
         self.attn = CausalSelfAttention(config, layer_idx)
-        self.mlp = MLP(config)
+        # Choose MLP type based on config
+        if config.mlp_type == "kan":
+            from nanochat.kan import KANMLP
+            self.mlp = KANMLP(config)
+        else:
+            self.mlp = MLP(config)
 
     def forward(self, x, ve, cos_sin, window_size, kv_cache):
         x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache)
@@ -207,14 +220,21 @@ class GPT(nn.Module):
 
         # Transformer blocks: uniform init with bound = sqrt(3) * std (same standard deviation as normal)
         n_embd = self.config.n_embd
+        n_layer = self.config.n_layer
         s = 3**0.5 * n_embd**-0.5 # sqrt(3) multiplier makes sure Uniform achieves the same std as Normal
         for block in self.transformer.h:
             torch.nn.init.uniform_(block.attn.c_q.weight, -s, s) # weights use Uniform to avoid outliers
             torch.nn.init.uniform_(block.attn.c_k.weight, -s, s)
             torch.nn.init.uniform_(block.attn.c_v.weight, -s, s)
             torch.nn.init.zeros_(block.attn.c_proj.weight) # projections are zero
-            torch.nn.init.uniform_(block.mlp.c_fc.weight, -s, s)
-            torch.nn.init.zeros_(block.mlp.c_proj.weight)
+            # MLP init depends on type
+            if hasattr(block.mlp, 'c_fc'):
+                # Standard MLP
+                torch.nn.init.uniform_(block.mlp.c_fc.weight, -s, s)
+                torch.nn.init.zeros_(block.mlp.c_proj.weight)
+            else:
+                # KAN MLP: init coefficient tensors
+                self._init_kan_mlp(block.mlp, n_embd, n_layer)
 
         # Per-layer scalars
         self.resid_lambdas.fill_(1.0)   # 1.0 => typical residual connections at init
@@ -286,6 +306,30 @@ class GPT(nn.Module):
         window_sizes[-1] = (long_window, 0)
         return window_sizes
 
+    def _init_kan_mlp(self, kan_mlp, n_embd, n_layer):
+        """Initialize KAN MLP coefficient tensors.
+
+        Uses Xavier init with degree-based scaling, plus residual scaling.
+        """
+        import math
+        from nanochat.kan import KANLayer
+        residual_scale = 1.0 / math.sqrt(2 * n_layer)
+
+        for module in kan_mlp.modules():
+            if isinstance(module, KANLayer):
+                # Xavier uniform init
+                nn.init.xavier_uniform_(module.C)
+                # Degree-based scaling (higher degree = smaller init)
+                max_deg = max(module.degrees_list)
+                if max_deg <= 3:
+                    degree_scale = 1.0
+                elif max_deg <= 7:
+                    degree_scale = 1.0 / math.sqrt(max_deg)
+                else:
+                    degree_scale = 1.0 / max_deg
+                # Apply both scalings
+                module.C.data *= degree_scale * residual_scale
+
     def get_device(self):
         return self.transformer.wte.weight.device
 
@@ -345,18 +389,28 @@ class GPT(nn.Module):
             'total': total,
         }
 
-    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02, weight_decay=0.0, adam_betas=(0.8, 0.95), scalar_lr=0.5):
+    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02, weight_decay=0.0, adam_betas=(0.8, 0.95), scalar_lr=0.5, kan_coeff_lr=0.1):
         model_dim = self.config.n_embd
         ddp, rank, local_rank, world_size = get_dist_info()
 
         # Separate out all parameters into groups
-        matrix_params = list(self.transformer.h.parameters())
+        # For KAN models, separate KAN coefficients from regular matrix params
+        all_block_params = list(self.transformer.h.parameters())
+        matrix_params = []
+        kan_coeff_params = []
+        for n, p in self.transformer.h.named_parameters():
+            if '.C' in n:  # KAN coefficient tensor (3D)
+                kan_coeff_params.append(p)
+            else:
+                matrix_params.append(p)
+
         value_embeds_params = list(self.value_embeds.parameters())
         embedding_params = list(self.transformer.wte.parameters())
         lm_head_params = list(self.lm_head.parameters())
         resid_params = [self.resid_lambdas]
         x0_params = [self.x0_lambdas]
-        assert len(list(self.parameters())) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params)
+        total_grouped = len(matrix_params) + len(kan_coeff_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params)
+        assert len(list(self.parameters())) == total_grouped, f"Parameter count mismatch: {len(list(self.parameters()))} vs {total_grouped}"
 
         # Scale the LR for the AdamW parameters by ∝1/√dmodel (tuned for 768 dim model)
         dmodel_lr_scale = (model_dim / 768) ** -0.5
@@ -371,6 +425,28 @@ class GPT(nn.Module):
             dict(kind='adamw', params=resid_params, lr=scalar_lr * 0.01, betas=adam_betas, eps=1e-10, weight_decay=0.0),
             dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),  # higher beta1 for x0
         ]
+
+        # KAN coefficient params - can use AdamW or Muon based on config
+        if kan_coeff_params:
+            kan_use_muon = getattr(self.config, 'kan_coeff_use_muon', False)
+            if kan_use_muon:
+                # Group by shape for Muon (requires 2D, so we flatten last two dims conceptually)
+                # Note: Muon will treat the 3D tensor as if it were 2D by operating on last two dims
+                for shape in sorted({p.shape for p in kan_coeff_params}):
+                    group_params = [p for p in kan_coeff_params if p.shape == shape]
+                    param_groups.append(dict(
+                        kind='muon', params=group_params, lr=matrix_lr,
+                        momentum=0.95, ns_steps=5, beta2=0.95, weight_decay=weight_decay,
+                    ))
+                print0(f"KAN coefficients ({len(kan_coeff_params)} tensors) using Muon optimizer")
+            else:
+                # AdamW for KAN coefficients (default, more conservative)
+                param_groups.append(dict(
+                    kind='adamw', params=kan_coeff_params,
+                    lr=kan_coeff_lr * dmodel_lr_scale, betas=adam_betas, eps=1e-10, weight_decay=0.01,
+                ))
+                print0(f"KAN coefficients ({len(kan_coeff_params)} tensors) using AdamW optimizer with lr={kan_coeff_lr * dmodel_lr_scale:.6f}")
+
         # Muon groups (matrix params, grouped by shape for stacking)
         for shape in sorted({p.shape for p in matrix_params}):
             group_params = [p for p in matrix_params if p.shape == shape]

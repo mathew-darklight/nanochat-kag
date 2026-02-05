@@ -86,9 +86,19 @@ parser.add_argument("--kag-attn-seq-len", type=int, default=256, help="max seque
 # Lambda wiggle
 parser.add_argument("--wiggle-mode", type=str, default="off", choices=["off", "always", "triggered"], help="lambda wiggle mode (default: off)")
 parser.add_argument("--wiggle-epsilon", type=float, default=0.02, help="wiggle amplitude (default: 0.02)")
+parser.add_argument("--wiggle-epsilon-end", type=float, default=None, help="final epsilon for decay schedule (default: None = no decay)")
 parser.add_argument("--wiggle-omega", type=float, default=0.01, help="temporal frequency, radians/step (~628 steps/cycle at default)")
 parser.add_argument("--wiggle-phi", type=float, default=0.0, help="depth phase shift per layer (0 = all in sync)")
 parser.add_argument("--wiggle-target", type=str, default="resid", choices=["resid", "x0", "both"], help="which lambdas to wiggle (default: resid)")
+# KAN MLP configuration
+parser.add_argument("--mlp-type", type=str, default="standard", choices=["standard", "kan"], help="MLP type: standard or kan")
+parser.add_argument("--kan-degrees", type=str, default="3,5", help="comma-separated polynomial degrees for KAN")
+parser.add_argument("--kan-basis", type=str, default="hermite", choices=["hermite", "chebyshev"], help="polynomial basis type")
+parser.add_argument("--kan-sigma", type=float, default=16.0, help="Hermite envelope sigma^2")
+parser.add_argument("--kan-multiplicative", action="store_true", help="use multiplicative KAN branches (A*B)")
+parser.add_argument("--kan-pade", action="store_true", help="use Pade-style denominator 1/(1+C^2)")
+parser.add_argument("--kan-coeff-lr", type=float, default=0.1, help="learning rate for KAN coefficients (AdamW)")
+parser.add_argument("--kan-coeff-use-muon", action="store_true", help="use Muon optimizer for KAN coefficients instead of AdamW")
 args = parser.parse_args()
 user_config = vars(args).copy()  # for logging
 # -----------------------------------------------------------------------------
@@ -175,7 +185,20 @@ if args.depth != 12:
 # Initialize the Model
 
 # Create a new model with random weights
-model_config_kwargs = dict(sequence_len=args.max_seq_len, vocab_size=vocab_size, n_layer=num_layers, n_head=num_heads, n_kv_head=num_kv_heads, n_embd=model_dim, window_pattern=args.window_pattern)
+# Parse KAN degrees from comma-separated string
+kan_degrees = tuple(int(d) for d in args.kan_degrees.split(','))
+model_config_kwargs = dict(
+    sequence_len=args.max_seq_len, vocab_size=vocab_size, n_layer=num_layers,
+    n_head=num_heads, n_kv_head=num_kv_heads, n_embd=model_dim, window_pattern=args.window_pattern,
+    # KAN configuration
+    mlp_type=args.mlp_type,
+    kan_degrees=kan_degrees,
+    kan_basis_type=args.kan_basis,
+    kan_envelope_sigma=args.kan_sigma,
+    kan_use_multiplicative=args.kan_multiplicative,
+    kan_use_pade=args.kan_pade,
+    kan_coeff_use_muon=args.kan_coeff_use_muon,
+)
 with torch.device("meta"):
     # All tensors are created as meta tensors (they have shape/dtype but no data)
     model_config = GPTConfig(**model_config_kwargs)
@@ -196,6 +219,12 @@ if resuming:
 
 orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
 model = torch.compile(model, dynamic=False) # the inputs to model will never change shape so dynamic=False is safe
+
+# Print KAN config if using KAN
+if args.mlp_type == "kan":
+    print0(f"KAN MLP: degrees={kan_degrees} basis={args.kan_basis} sigma={args.kan_sigma}")
+    print0(f"KAN MLP: multiplicative={args.kan_multiplicative} pade={args.kan_pade}")
+    print0(f"KAN MLP: coeff_lr={args.kan_coeff_lr} use_muon={args.kan_coeff_use_muon}")
 
 # Detailed parameter counts
 param_counts = orig_model.num_scaling_params()
@@ -230,7 +259,10 @@ if args.wiggle_mode == "triggered":
     args.wiggle_mode = "off"
 if args.wiggle_mode != "off":
     cycle_len = 2 * math.pi / args.wiggle_omega if args.wiggle_omega > 0 else float('inf')
-    print0(f"Lambda wiggle: mode={args.wiggle_mode} eps={args.wiggle_epsilon} "
+    eps_str = f"eps={args.wiggle_epsilon}"
+    if args.wiggle_epsilon_end is not None:
+        eps_str += f"→{args.wiggle_epsilon_end}"
+    print0(f"Lambda wiggle: mode={args.wiggle_mode} {eps_str} "
            f"omega={args.wiggle_omega} (~{cycle_len:.0f} steps/cycle) "
            f"phi={args.wiggle_phi} target={args.wiggle_target}")
     if args.wiggle_epsilon >= 0.5:
@@ -267,6 +299,7 @@ optimizer = model.setup_optimizer(
     weight_decay=weight_decay_scaled,
     adam_betas=adam_betas,
     scalar_lr=args.scalar_lr * batch_lr_scale,
+    kan_coeff_lr=args.kan_coeff_lr * batch_lr_scale,
 )
 
 if resuming:
@@ -484,8 +517,14 @@ while True:
     # apply lambda wiggle before forward pass
     wiggle_perturbation = None
     if wiggle_active:
+        # compute current epsilon (with optional decay schedule)
+        if args.wiggle_epsilon_end is not None:
+            progress = step / num_iterations
+            current_epsilon = args.wiggle_epsilon + (args.wiggle_epsilon_end - args.wiggle_epsilon) * progress
+        else:
+            current_epsilon = args.wiggle_epsilon
         wiggle_perturbation = compute_wiggle(
-            step, num_layers, args.wiggle_epsilon, args.wiggle_omega,
+            step, num_layers, current_epsilon, args.wiggle_omega,
             args.wiggle_phi, device=orig_model.resid_lambdas.device,
         )
         if args.wiggle_target in ("resid", "both"):
