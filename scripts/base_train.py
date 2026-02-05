@@ -23,6 +23,9 @@ import wandb
 import torch
 import torch.distributed as dist
 
+# FSDP via Accelerate (optional)
+_accelerator = None  # Global accelerator instance when using FSDP
+
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops
@@ -89,14 +92,46 @@ parser.add_argument("--wiggle-epsilon", type=float, default=0.02, help="wiggle a
 parser.add_argument("--wiggle-omega", type=float, default=0.01, help="temporal frequency, radians/step (~628 steps/cycle at default)")
 parser.add_argument("--wiggle-phi", type=float, default=0.0, help="depth phase shift per layer (0 = all in sync)")
 parser.add_argument("--wiggle-target", type=str, default="resid", choices=["resid", "x0", "both"], help="which lambdas to wiggle (default: resid)")
+# FSDP for large models (8B+)
+parser.add_argument("--fsdp", action="store_true", help="Use FSDP via Accelerate for 8B+ models")
+parser.add_argument("--fsdp-sharding", type=str, default="FULL_SHARD", choices=["FULL_SHARD", "SHARD_GRAD_OP", "NO_SHARD"], help="FSDP sharding strategy")
 args = parser.parse_args()
 user_config = vars(args).copy()  # for logging
 # -----------------------------------------------------------------------------
 
 # Compute init
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
-ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
-master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
+
+if args.fsdp:
+    # FSDP mode via Accelerate
+    from accelerate import Accelerator
+    from accelerate.utils import FullyShardedDataParallelPlugin
+
+    fsdp_plugin = FullyShardedDataParallelPlugin(
+        sharding_strategy=args.fsdp_sharding,  # "full", "grad_op", "no_shard"
+        backward_prefetch="backward_pre",
+        auto_wrap_policy="transformer_based_wrap",
+        transformer_cls_names_to_wrap=["Block"],  # nanochat.gpt.Block
+        use_orig_params=True,  # Required for torch.compile
+        sync_module_states=True,
+    )
+
+    _accelerator = Accelerator(
+        mixed_precision="bf16",
+        fsdp_plugin=fsdp_plugin,
+    )
+    device = _accelerator.device
+    ddp = True
+    ddp_rank = _accelerator.process_index
+    ddp_local_rank = _accelerator.local_process_index
+    ddp_world_size = _accelerator.num_processes
+    master_process = _accelerator.is_main_process
+    print0 = lambda *a, **k: print(*a, **k) if master_process else None
+    print0(f"FSDP mode enabled via Accelerate (sharding={args.fsdp_sharding}, world_size={ddp_world_size})")
+else:
+    # Standard DDP mode
+    ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+    master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
 autocast_ctx = torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16) if device_type == "cuda" else nullcontext()
 synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
 get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
@@ -195,7 +230,14 @@ if resuming:
     del model_data # free up this memory after the copy
 
 orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
-model = torch.compile(model, dynamic=False) # the inputs to model will never change shape so dynamic=False is safe
+
+if args.fsdp:
+    # FSDP: convert model to bfloat16 for uniform dtype (required by FSDP)
+    model = model.to(torch.bfloat16)
+    print0("FSDP: Model converted to bfloat16")
+    # FSDP wrapping happens in accelerator.prepare(), compile after
+else:
+    model = torch.compile(model, dynamic=False) # the inputs to model will never change shape so dynamic=False is safe
 
 # Detailed parameter counts
 param_counts = orig_model.num_scaling_params()
@@ -260,14 +302,26 @@ print0(f"Total training FLOPs estimate: {num_flops_per_token * total_tokens:e}")
 # -----------------------------------------------------------------------------
 # Initialize the Optimizer (combined MuonAdamW: Muon for matrix params, AdamW for rest)
 adam_betas = (args.adam_beta1, args.adam_beta2)
-optimizer = model.setup_optimizer(
-    unembedding_lr=args.unembedding_lr * batch_lr_scale,
-    embedding_lr=args.embedding_lr * batch_lr_scale,
-    matrix_lr=args.matrix_lr * batch_lr_scale,
-    weight_decay=weight_decay_scaled,
-    adam_betas=adam_betas,
-    scalar_lr=args.scalar_lr * batch_lr_scale,
-)
+
+if args.fsdp:
+    # FSDP mode: use Moonlight's Muon optimizer
+    from nanochat.muon_distributed import create_muon_optimizer
+    optimizer = create_muon_optimizer(
+        orig_model,
+        lr=args.matrix_lr * batch_lr_scale,
+        wd=weight_decay_scaled,
+        adamw_betas=adam_betas,
+    )
+else:
+    # Standard mode: use existing DistMuonAdamW
+    optimizer = model.setup_optimizer(
+        unembedding_lr=args.unembedding_lr * batch_lr_scale,
+        embedding_lr=args.embedding_lr * batch_lr_scale,
+        matrix_lr=args.matrix_lr * batch_lr_scale,
+        weight_decay=weight_decay_scaled,
+        adam_betas=adam_betas,
+        scalar_lr=args.scalar_lr * batch_lr_scale,
+    )
 
 if resuming:
     optimizer.load_state_dict(optimizer_data)
@@ -278,6 +332,14 @@ if resuming:
 dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
 train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict)
 build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", device=device)
+
+# FSDP: wrap model, optimizer, dataloader with Accelerate
+if args.fsdp:
+    model, optimizer, train_loader = _accelerator.prepare(model, optimizer, train_loader)
+    # Now compile after FSDP wrapping
+    model = torch.compile(model, dynamic=False)
+    print0("FSDP: Model, optimizer, and dataloader wrapped with Accelerate")
+
 x, y, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
 
 # -----------------------------------------------------------------------------
@@ -451,29 +513,45 @@ while True:
 
     # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
     if last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
-        save_checkpoint(
-            checkpoint_dir,
-            step,
-            orig_model.state_dict(), # model parameters
-            optimizer.state_dict(), # optimizer state
-            { # metadata saved as json
-                "step": step,
-                "val_bpb": val_bpb, # loss at last step
-                "model_config": model_config_kwargs,
-                "user_config": user_config, # inputs to the training script
-                "device_batch_size": args.device_batch_size,
-                "max_seq_len": args.max_seq_len,
-                "dataloader_state_dict": dataloader_state_dict,
-                "loop_state": { # all loop state (other than step) so that we can resume training
-                    "min_val_bpb": min_val_bpb,
-                    "smooth_train_loss": smooth_train_loss,
-                    "total_training_time": total_training_time,
-                    "wiggle_active": wiggle_active,
-                    "wiggle_trigger_step": wiggle_trigger_step,
+        if args.fsdp:
+            # FSDP: use Accelerate's save_state for sharded checkpoints
+            fsdp_ckpt_dir = os.path.join(checkpoint_dir, f"step_{step:06d}")
+            _accelerator.save_state(fsdp_ckpt_dir)
+            if master_process:
+                import json
+                meta_path = os.path.join(fsdp_ckpt_dir, "meta.json")
+                with open(meta_path, "w") as f:
+                    json.dump({
+                        "step": step,
+                        "val_bpb": val_bpb,
+                        "model_config": model_config_kwargs,
+                        "user_config": user_config,
+                    }, f, indent=2)
+            print0(f"FSDP checkpoint saved to {fsdp_ckpt_dir}")
+        else:
+            save_checkpoint(
+                checkpoint_dir,
+                step,
+                orig_model.state_dict(), # model parameters
+                optimizer.state_dict(), # optimizer state
+                { # metadata saved as json
+                    "step": step,
+                    "val_bpb": val_bpb, # loss at last step
+                    "model_config": model_config_kwargs,
+                    "user_config": user_config, # inputs to the training script
+                    "device_batch_size": args.device_batch_size,
+                    "max_seq_len": args.max_seq_len,
+                    "dataloader_state_dict": dataloader_state_dict,
+                    "loop_state": { # all loop state (other than step) so that we can resume training
+                        "min_val_bpb": min_val_bpb,
+                        "smooth_train_loss": smooth_train_loss,
+                        "total_training_time": total_training_time,
+                        "wiggle_active": wiggle_active,
+                        "wiggle_trigger_step": wiggle_trigger_step,
+                    },
                 },
-            },
-            rank=ddp_rank,
-        )
+                rank=ddp_rank,
+            )
 
     # termination conditions (TODO: possibly also add loss explosions etc.)
     if last_step:
@@ -500,7 +578,10 @@ while True:
             loss = model(x, y)
         train_loss = loss.detach() # for logging
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
-        loss.backward()
+        if args.fsdp:
+            _accelerator.backward(loss)
+        else:
+            loss.backward()
         x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
     # remove wiggle before optimizer step (so optimizer sees true lambda values)
     if wiggle_perturbation is not None:
